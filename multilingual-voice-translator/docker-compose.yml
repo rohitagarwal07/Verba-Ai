@@ -1,0 +1,151 @@
+version: "3.9"
+
+networks:
+  voxbridge-net:
+    driver: bridge
+
+volumes:
+  model-cache:
+  tts-models:
+
+services:
+
+  # ─────────────────────────────────────────────
+  # Speech-to-Text Service (Whisper)
+  # ─────────────────────────────────────────────
+  stt-service:
+    build:
+      context: ./services/speech-to-text
+      dockerfile: Dockerfile
+    container_name: voxbridge-stt
+    ports:
+      - "8001:8001"
+    networks:
+      - voxbridge-net
+    volumes:
+      - model-cache:/root/.cache/whisper
+    environment:
+      - WHISPER_MODEL=medium
+      - PYTHONUNBUFFERED=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # Translation Service (NLLB-200)
+  # ─────────────────────────────────────────────
+  translation-service:
+    build:
+      context: ./services/translation
+      dockerfile: Dockerfile
+    container_name: voxbridge-translation
+    ports:
+      - "8002:8002"
+    networks:
+      - voxbridge-net
+    volumes:
+      - model-cache:/root/.cache/huggingface
+    environment:
+      - TRANSLATION_MODEL=facebook/nllb-200-distilled-600M
+      - PYTHONUNBUFFERED=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # Text-to-Speech Service (Coqui XTTS-v2)
+  # ─────────────────────────────────────────────
+  tts-service:
+    build:
+      context: ./services/text-to-speech
+      dockerfile: Dockerfile
+    container_name: voxbridge-tts
+    ports:
+      - "8003:8003"
+    networks:
+      - voxbridge-net
+    volumes:
+      - tts-models:/root/.local/share/tts
+    environment:
+      - PYTHONUNBUFFERED=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # Backend API (FastAPI Orchestrator)
+  # ─────────────────────────────────────────────
+  backend:
+    build:
+      context: ./services/backend
+      dockerfile: Dockerfile
+    container_name: voxbridge-backend
+    ports:
+      - "8000:8000"
+    networks:
+      - voxbridge-net
+    environment:
+      - STT_URL=http://stt-service:8001
+      - TRANSLATION_URL=http://translation-service:8002
+      - TTS_URL=http://tts-service:8003
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      stt-service:
+        condition: service_healthy
+      translation-service:
+        condition: service_healthy
+      tts-service:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─────────────────────────────────────────────
+  # Frontend (Nginx)
+  # ─────────────────────────────────────────────
+  frontend:
+    image: nginx:alpine
+    container_name: voxbridge-frontend
+    ports:
+      - "3000:80"
+    networks:
+      - voxbridge-net
+    volumes:
+      - ./frontend:/usr/share/nginx/html:ro
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - backend
+    restart: unless-stopped

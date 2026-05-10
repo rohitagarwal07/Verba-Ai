@@ -1,0 +1,173 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tts-service
+  namespace: voxbridge
+  labels:
+    app: tts-service
+    tier: ai
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tts-service
+  template:
+    metadata:
+      labels:
+        app: tts-service
+    spec:
+      containers:
+        - name: tts-service
+          image: voxbridge/tts-service:latest
+          ports:
+            - containerPort: 8003
+          resources:
+            requests:
+              memory: "4Gi"
+              cpu: "1"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "8Gi"
+              cpu: "4"
+              nvidia.com/gpu: "1"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8003
+            initialDelaySeconds: 60
+            periodSeconds: 30
+          volumeMounts:
+            - name: tts-models
+              mountPath: /root/.local/share/tts
+      volumes:
+        - name: tts-models
+          persistentVolumeClaim:
+            claimName: tts-models-pvc
+      nodeSelector:
+        accelerator: nvidia-gpu
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tts-service
+  namespace: voxbridge
+spec:
+  selector:
+    app: tts-service
+  ports:
+    - port: 8003
+      targetPort: 8003
+  type: ClusterIP
+---
+# ── Backend API ──
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: voxbridge
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      containers:
+        - name: backend
+          image: voxbridge/backend:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: STT_URL
+              value: "http://stt-service:8001"
+            - name: TRANSLATION_URL
+              value: "http://translation-service:8002"
+            - name: TTS_URL
+              value: "http://tts-service:8003"
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "250m"
+            limits:
+              memory: "1Gi"
+              cpu: "1"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: voxbridge
+spec:
+  selector:
+    app: backend
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: backend-hpa
+  namespace: voxbridge
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: backend
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+---
+# ── Ingress ──
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: voxbridge-ingress
+  namespace: voxbridge
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/websocket-services: "backend"
+spec:
+  rules:
+    - host: voxbridge.yourdomain.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: 80
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: backend
+                port:
+                  number: 8000
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: backend
+                port:
+                  number: 8000
